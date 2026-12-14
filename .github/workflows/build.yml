@@ -1,0 +1,110 @@
+name: build
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: tailscale release tag to build (default is the latest release)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick the tailscale release
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$(gh api repos/tailscale/tailscale/releases/latest -q .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out this repository
+        if: steps.pick.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: self
+          persist-credentials: false
+
+      - name: Check out tailscale
+        if: steps.pick.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tailscale/tailscale
+          ref: ${{ steps.pick.outputs.tag }}
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.pick.outputs.skip != 'true'
+        with:
+          go-version-file: src/go.mod
+          cache: false
+
+      - name: Build tailscaled (extra-small, multi-call)
+        if: steps.pick.outputs.skip != 'true'
+        working-directory: src
+        env:
+          GOOS: linux
+          GOARCH: arm
+          GOARM: "7"
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          ./build_dist.sh --extra-small --box -o ../tailscaled ./cmd/tailscaled
+          file ../tailscaled | tee /dev/stderr | grep -q "ELF 32-bit LSB executable, ARM"
+
+      - name: Package and sign
+        if: steps.pick.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          mkdir out
+          binsha=$(sha256sum tailscaled | cut -d' ' -f1)
+          gzip -9n -c tailscaled > out/tailscaled.gz
+          cp src/LICENSE out/LICENSE.tailscale
+          printf 'version=%s\nsha256=%s\nsize=%s\nbinsha256=%s\nbinsize=%s\n' \
+            "${TAG#v}" \
+            "$(sha256sum out/tailscaled.gz | cut -d' ' -f1)" \
+            "$(stat -c %s out/tailscaled.gz)" \
+            "$binsha" \
+            "$(stat -c %s tailscaled)" > out/manifest.txt
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/key.pem" -out out/manifest.sig out/manifest.txt
+          rm -f "$RUNNER_TEMP/key.pem"
+          openssl dgst -sha256 -verify self/sign.pub -signature out/manifest.sig out/manifest.txt
+          cat out/manifest.txt
+
+      - name: Release
+        if: steps.pick.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --title "tailscale $TAG (linux/armv7, extra-small)" \
+            --notes "Unofficial build of tailscale $TAG for linux/arm (GOARM=7) with build_dist.sh --extra-small --box. manifest.txt is signed with the key in sign.pub (ECDSA P-256, SHA-256)." \
+            out/tailscaled.gz out/manifest.txt out/manifest.sig out/LICENSE.tailscale
